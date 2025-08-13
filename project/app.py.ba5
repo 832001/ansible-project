@@ -1,0 +1,214 @@
+import re
+import csv
+import subprocess
+from flask import Flask, render_template, request, redirect, url_for, send_file
+import mysql.connector
+
+app = Flask(__name__)
+
+INVENTORY_FILE = 'inventory.ini'
+DB_CONFIG = {
+    'host': 'localhost',
+    'user': 'root',
+    'password': 'mohamed111111',
+    'database': 'winrm'
+}
+
+def read_ips():
+    with open(INVENTORY_FILE, 'r') as f:
+        content = f.read()
+    ips = re.findall(r'\d+\.\d+\.\d+\.\d+', content.split('[windows]')[1].split('[windows:vars]')[0])
+    return ips
+
+def add_ip(ip):
+    with open(INVENTORY_FILE, 'r') as f:
+        lines = f.readlines()
+
+    if ip in ''.join(lines):
+        return
+
+    new_lines = []
+    inserted = False
+    for line in lines:
+        new_lines.append(line)
+        if line.strip() == '[windows]':
+            inserted = True
+    if inserted:
+        index = new_lines.index('[windows]\n') + 1
+        new_lines.insert(index, ip + '\n')
+        with open(INVENTORY_FILE, 'w') as f:
+            f.writelines(new_lines)
+
+def insert_user_data(ip, computer_name, local_user, admin_user, rdp_user, ps_computer_name):
+    conn = mysql.connector.connect(**DB_CONFIG)
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO user_data (ip_address, computer_name, local_user, admin_user, rdp_user, ps_computer_name)
+        VALUES (%s, %s, %s, %s, %s, %s)
+    """, (ip, computer_name, local_user, admin_user, rdp_user, ps_computer_name))
+    conn.commit()
+    cursor.close()
+    conn.close()
+
+def fetch_user_data(search_ip=None):
+    conn = mysql.connector.connect(**DB_CONFIG)
+    cursor = conn.cursor()
+    if search_ip:
+        cursor.execute("""
+            SELECT id, ip_address, computer_name, local_user, admin_user, rdp_user, ps_computer_name
+            FROM user_data WHERE ip_address LIKE %s
+        """, ('%' + search_ip + '%',))
+    else:
+        cursor.execute("SELECT id, ip_address, computer_name, local_user, admin_user, rdp_user, ps_computer_name FROM user_data")
+    results = cursor.fetchall()
+    cursor.close()
+    conn.close()
+    return results
+
+def delete_user_by_id(user_id):
+    conn = mysql.connector.connect(**DB_CONFIG)
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM user_data WHERE id = %s", (user_id,))
+    conn.commit()
+    cursor.close()
+    conn.close()
+
+@app.route('/')
+def index():
+    return render_template('index.html')
+
+@app.route('/list')
+def list_ips():
+    ips = read_ips()
+    return render_template('list.html', ips=ips)
+
+@app.route('/add', methods=['GET', 'POST'])
+def add():
+    message = ''
+    if request.method == 'POST':
+        if 'file' in request.files:
+            file = request.files['file']
+            if file and file.filename.endswith('.csv'):
+                stream = file.stream.read().decode("UTF8").splitlines()
+                csv_input = csv.reader(stream)
+                for row in csv_input:
+                    for ip in row:
+                        add_ip(ip.strip())
+                message = 'IPs added successfully from CSV.'
+        elif 'ip' in request.form:
+            ip = request.form['ip']
+            if re.match(r'^\d+\.\d+\.\d+\.\d+$', ip):
+                add_ip(ip)
+                message = 'IP added successfully.'
+            else:
+                message = 'Invalid IP format.'
+    return render_template('add.html', message=message)
+
+@app.route('/delete/<ip>', methods=['POST'])
+def delete_ip(ip):
+    with open(INVENTORY_FILE, 'r') as f:
+        lines = f.readlines()
+
+    new_lines = []
+    inside_windows = False
+    for line in lines:
+        if line.strip() == '[windows]':
+            inside_windows = True
+            new_lines.append(line)
+            continue
+        elif line.strip().startswith('[') and line.strip() != '[windows]':
+            inside_windows = False
+        if inside_windows and line.strip() == ip:
+            continue
+        new_lines.append(line)
+
+    with open(INVENTORY_FILE, 'w') as f:
+        f.writelines(new_lines)
+    return redirect(url_for('list_ips'))
+
+@app.route('/export')
+def export():
+    ips = read_ips()
+    export_path = 'exported_ips.csv'
+    with open(export_path, 'w', newline='') as f:
+        writer = csv.writer(f)
+        for ip in ips:
+            writer.writerow([ip])
+    return send_file(export_path, as_attachment=True)
+
+@app.route('/run_script', methods=['GET', 'POST'])
+def run_script():
+    result = None
+    ips = read_ips()
+
+    if request.method == 'POST':
+        # Check if "run all" button was pressed (no ips selected in form)
+        if 'run_all' in request.form:
+            if not ips:
+                result = "No IPs found in inventory."
+            else:
+                try:
+                    ip_limit = ','.join(ips)
+                    completed = subprocess.run(
+                        ['ansible-playbook', 'collect_users.yml', '-i', INVENTORY_FILE, '-l', ip_limit],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True
+                    )
+                    result = completed.stdout + '\n' + completed.stderr
+                except Exception as e:
+                    result = f"Error running Ansible: {e}"
+
+        else:
+            selected_ips = request.form.getlist('ips')
+            playbook = request.form.get('playbook')
+
+            if not selected_ips:
+                result = "No IPs selected."
+            elif not playbook:
+                result = "No playbook selected."
+            else:
+                try:
+                    ip_limit = ','.join(selected_ips)
+                    completed = subprocess.run(
+                        ['ansible-playbook', playbook, '-i', INVENTORY_FILE, '-l', ip_limit],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True
+                    )
+                    result = completed.stdout + '\n' + completed.stderr
+                except Exception as e:
+                    result = f"Error running Ansible: {e}"
+
+    return render_template('run_script.html', result=result, ips=ips)
+
+@app.route('/users', methods=['GET', 'POST'])
+def users():
+    if request.method == 'POST':
+        if request.form.get('action') == 'delete' and request.form.get('id'):
+            delete_user_by_id(request.form['id'])
+            return redirect(url_for('users'))
+
+    search_ip = request.args.get('search')
+    user_records = fetch_user_data(search_ip)
+    return render_template('users.html', users=user_records, search_ip=search_ip or '')
+
+@app.route('/users/add', methods=['GET', 'POST'])
+def add_user_record():
+    message = ''
+    if request.method == 'POST':
+        try:
+            ip = request.form['ip']
+            computer_name = request.form['computer_name']
+            local_user = request.form['local_user']
+            admin_user = request.form['admin_user']
+            rdp_user = request.form['rdp_user']
+            ps_computer_name = request.form['ps_computer_name']
+            insert_user_data(ip, computer_name, local_user, admin_user, rdp_user, ps_computer_name)
+            message = 'User record added successfully.'
+        except Exception as e:
+            message = f'Error: {e}'
+    return render_template('add_user.html', message=message)
+
+if __name__ == '__main__':
+    app.run(debug=True, host='0.0.0.0')

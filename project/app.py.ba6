@@ -1,0 +1,287 @@
+import re
+import csv
+import subprocess
+import os
+from flask import Flask, render_template, request, redirect, url_for, send_file, flash
+import mysql.connector
+
+app = Flask(__name__)
+app.secret_key = 'your_secret_key_here'  # Change this to a strong secret key
+
+INVENTORY_FILE = 'inventory.ini'
+PLAYBOOKS_DIR = '/root/project/playbooks'  # Set your playbooks directory here
+
+DB_CONFIG = {
+    'host': 'localhost',
+    'user': 'root',
+    'password': 'mohamed111111',
+    'database': 'winrm'
+}
+
+def read_ips():
+    """Read IP addresses from inventory.ini under [windows] section."""
+    ips = []
+    inside_windows = False
+    try:
+        with open(INVENTORY_FILE, 'r') as f:
+            for line in f:
+                line_strip = line.strip()
+                if line_strip == '[windows]':
+                    inside_windows = True
+                    continue
+                if line_strip.startswith('[') and inside_windows:
+                    break
+                if inside_windows and re.match(r'^\d+\.\d+\.\d+\.\d+$', line_strip):
+                    ips.append(line_strip)
+    except FileNotFoundError:
+        pass
+    return ips
+
+def add_ip(ip):
+    """Add a single IP to the inventory.ini under [windows] section, avoid duplicates."""
+    if not re.match(r'^\d+\.\d+\.\d+\.\d+$', ip):
+        return False
+
+    try:
+        with open(INVENTORY_FILE, 'r') as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        lines = ['[windows]\n']
+
+    # Prevent duplicate IPs
+    if any(ip == line.strip() for line in lines):
+        return False
+
+    try:
+        index = lines.index('[windows]\n') + 1
+    except ValueError:
+        lines.append('[windows]\n')
+        index = len(lines)
+
+    lines.insert(index, ip + '\n')
+
+    with open(INVENTORY_FILE, 'w') as f:
+        f.writelines(lines)
+    return True
+
+def insert_user_data(ip, computer_name, local_user, admin_user, rdp_user, ps_computer_name):
+    """Insert user data into MariaDB."""
+    try:
+        conn = mysql.connector.connect(**DB_CONFIG)
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO user_data (ip_address, computer_name, local_user, admin_user, rdp_user, ps_computer_name)
+            VALUES (%s, %s, %s, %s, %s, %s)
+        """, (ip, computer_name, local_user, admin_user, rdp_user, ps_computer_name))
+        conn.commit()
+    except mysql.connector.Error as err:
+        print(f"DB Error: {err}")
+        return False
+    finally:
+        if cursor:
+            cursor.close()
+        if conn:
+            conn.close()
+    return True
+
+def fetch_user_data(search_ip=None):
+    """Fetch user data from MariaDB, optionally filtered by IP."""
+    try:
+        conn = mysql.connector.connect(**DB_CONFIG)
+        cursor = conn.cursor()
+        if search_ip:
+            cursor.execute("""
+                SELECT id, ip_address, computer_name, local_user, admin_user, rdp_user, ps_computer_name
+                FROM user_data WHERE ip_address LIKE %s
+            """, ('%' + search_ip + '%',))
+        else:
+            cursor.execute("""
+                SELECT id, ip_address, computer_name, local_user, admin_user, rdp_user, ps_computer_name
+                FROM user_data
+            """)
+        results = cursor.fetchall()
+    except mysql.connector.Error as err:
+        print(f"DB Error: {err}")
+        results = []
+    finally:
+        if cursor:
+            cursor.close()
+        if conn:
+            conn.close()
+    return results
+
+def delete_user_by_id(user_id):
+    """Delete user record by ID from MariaDB."""
+    try:
+        conn = mysql.connector.connect(**DB_CONFIG)
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM user_data WHERE id = %s", (user_id,))
+        conn.commit()
+    except mysql.connector.Error as err:
+        print(f"DB Error: {err}")
+    finally:
+        if cursor:
+            cursor.close()
+        if conn:
+            conn.close()
+
+def get_playbooks():
+    """Return a sorted list of .yml and .yaml playbook files from PLAYBOOKS_DIR."""
+    playbooks = []
+    try:
+        for f in os.listdir(PLAYBOOKS_DIR):
+            if f.endswith('.yml') or f.endswith('.yaml'):
+                playbooks.append(f)
+    except FileNotFoundError:
+        pass
+    return sorted(playbooks)
+
+@app.route('/')
+def index():
+    return render_template('index.html')
+
+@app.route('/list')
+def list_ips():
+    ips = read_ips()
+    return render_template('list.html', ips=ips)
+
+@app.route('/add', methods=['GET', 'POST'])
+def add():
+    if request.method == 'POST':
+        if 'file' in request.files:
+            file = request.files['file']
+            if file and file.filename.endswith('.csv'):
+                stream = file.stream.read().decode("UTF8").splitlines()
+                csv_input = csv.reader(stream)
+                added = 0
+                for row in csv_input:
+                    for ip in row:
+                        if add_ip(ip.strip()):
+                            added += 1
+                flash(f'{added} IP(s) added successfully from CSV.')
+            else:
+                flash('Please upload a valid CSV file.')
+        elif 'ip' in request.form:
+            ip = request.form['ip'].strip()
+            if add_ip(ip):
+                flash('IP added successfully.')
+            else:
+                flash('Invalid IP format or IP already exists.')
+        else:
+            flash('No input received.')
+    return render_template('add.html')
+
+@app.route('/delete/<ip>', methods=['POST'])
+def delete_ip(ip):
+    try:
+        with open(INVENTORY_FILE, 'r') as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        flash('Inventory file not found.')
+        return redirect(url_for('list_ips'))
+
+    new_lines = []
+    inside_windows = False
+    for line in lines:
+        if line.strip() == '[windows]':
+            inside_windows = True
+            new_lines.append(line)
+            continue
+        elif line.strip().startswith('[') and line.strip() != '[windows]':
+            inside_windows = False
+
+        if inside_windows and line.strip() == ip:
+            continue
+        new_lines.append(line)
+
+    with open(INVENTORY_FILE, 'w') as f:
+        f.writelines(new_lines)
+
+    flash(f'IP {ip} deleted successfully.')
+    return redirect(url_for('list_ips'))
+
+@app.route('/export')
+def export():
+    ips = read_ips()
+    export_path = 'exported_ips.csv'
+    with open(export_path, 'w', newline='') as f:
+        writer = csv.writer(f)
+        for ip in ips:
+            writer.writerow([ip])
+    return send_file(export_path, as_attachment=True)
+
+@app.route('/run_script', methods=['GET', 'POST'])
+def run_script():
+    result = None
+    ips = read_ips()
+    playbooks = get_playbooks()
+
+    if request.method == 'POST':
+        playbook = request.form.get('playbook')
+        if not playbook:
+            flash("No playbook selected.")
+            return render_template('run_script.html', result=result, ips=ips, playbooks=playbooks)
+
+        if 'run_all' in request.form:
+            if not ips:
+                result = "No IPs found in inventory."
+            else:
+                ip_limit = ','.join(ips)
+        else:
+            selected_ips = request.form.getlist('ips')
+            if not selected_ips:
+                flash("No IPs selected.")
+                return render_template('run_script.html', result=result, ips=ips, playbooks=playbooks)
+            ip_limit = ','.join(selected_ips)
+
+        if not result:
+            try:
+                # Provide full path to playbook file
+                playbook_path = os.path.join(PLAYBOOKS_DIR, playbook)
+                completed = subprocess.run(
+                    ['ansible-playbook', playbook_path, '-i', INVENTORY_FILE, '-l', ip_limit],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True
+                )
+                result = completed.stdout + '\n' + completed.stderr
+            except Exception as e:
+                result = f"Error running Ansible: {e}"
+
+    return render_template('run_script.html', result=result, ips=ips, playbooks=playbooks)
+
+@app.route('/users', methods=['GET', 'POST'])
+def users():
+    if request.method == 'POST':
+        if request.form.get('action') == 'delete' and request.form.get('id'):
+            delete_user_by_id(request.form['id'])
+            flash('User record deleted successfully.')
+            return redirect(url_for('users'))
+
+    search_ip = request.args.get('search')
+    user_records = fetch_user_data(search_ip)
+    return render_template('users.html', users=user_records, search_ip=search_ip or '')
+
+@app.route('/users/add', methods=['GET', 'POST'])
+def add_user_record():
+    if request.method == 'POST':
+        ip = request.form.get('ip', '').strip()
+        computer_name = request.form.get('computer_name', '').strip()
+        local_user = request.form.get('local_user', '').strip()
+        admin_user = request.form.get('admin_user', '').strip()
+        rdp_user = request.form.get('rdp_user', '').strip()
+        ps_computer_name = request.form.get('ps_computer_name', '').strip()
+
+        if not ip or not computer_name:
+            flash('IP and Computer Name are required.')
+        else:
+            if insert_user_data(ip, computer_name, local_user, admin_user, rdp_user, ps_computer_name):
+                flash('User record added successfully.')
+                return redirect(url_for('users'))
+            else:
+                flash('Failed to add user record. Check server logs.')
+
+    return render_template('add_user.html')
+
+if __name__ == '__main__':
+    app.run(debug=True, host='0.0.0.0')

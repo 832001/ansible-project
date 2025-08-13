@@ -1,0 +1,48 @@
+- name: Create one VM from template on vCenter
+  hosts: localhost
+  gather_facts: no
+  vars:
+    vcenter_hostname: "10.19.170.195"
+    vcenter_username: "HV.Service.Tharwat@vsphere.local"
+    vcenter_password: "P@ssw0rd@@333"
+    datacenter_name: "VxRail-Datacenter"
+    cluster_name: "VxRail-Virtual-SAN-Cluster-0c2675f4-e898-43a7-a4d2-b59741d0c492"
+    template_name: "New-test-VM-Ter"
+    vm_name: "ansible-terraform"
+    vm_folder: "Ansible-VMs"
+    network_name: "MGMT-554"
+    datastore_name: "VxRail-Virtual-SAN-Datastore-0c2675f4-e898-43a7-a4d2-b59741d0c492"
+    vm_ip: "192.168.1.155"
+    vm_gateway: "192.168.1.1"
+    vm_netmask: "255.255.255.0"
+
+  tasks:
+    - name: Deploy VM from template
+      community.vmware.vmware_guest:
+        hostname: "{{ vcenter_hostname }}"
+        username: "{{ vcenter_username }}"
+        password: "{{ vcenter_password }}"
+        validate_certs: no
+        datacenter: "{{ datacenter_name }}"
+        cluster: "{{ cluster_name }}"
+        folder: "{{ vm_folder }}"
+        name: "{{ vm_name }}"
+        template: "{{ template_name }}"
+        state: poweredon
+        wait_for_ip_address: yes
+        disk:
+          - size_gb: 80
+            type: thin
+            datastore: "{{ datastore_name }}"
+        hardware:
+          memory_mb: 2048
+          num_cpus: 2
+        networks:
+          - name: "{{ network_name }}"
+            type: static
+            ip: "{{ vm_ip }}"
+            netmask: "{{ vm_netmask }}"
+            gateway: "{{ vm_gateway }}"
+        customization:
+          hostname: "{{ vm_name }}"
+          domain: "lab.local"

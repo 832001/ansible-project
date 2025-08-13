@@ -1,0 +1,124 @@
+from flask import Flask, render_template, request, redirect, url_for, send_file
+import re
+import csv
+import os
+import subprocess
+import tempfile
+
+app = Flask(__name__)
+
+INVENTORY_FILE = 'inventory.ini'
+
+def read_ips():
+    with open(INVENTORY_FILE, 'r') as f:
+        content = f.read()
+    ips = re.findall(r'\d+\.\d+\.\d+\.\d+', content.split('[windows]')[1].split('[windows:vars]')[0])
+    return ips
+
+def add_ip(ip):
+    with open(INVENTORY_FILE, 'r') as f:
+        lines = f.readlines()
+
+    if ip in ''.join(lines):
+        return  # IP already exists
+
+    new_lines = []
+    inserted = False
+    for line in lines:
+        new_lines.append(line)
+        if line.strip() == '[windows]':
+            inserted = True
+    if inserted:
+        index = new_lines.index('[windows]\n') + 1
+        new_lines.insert(index, ip + '\n')
+        with open(INVENTORY_FILE, 'w') as f:
+            f.writelines(new_lines)
+
+@app.route('/')
+def index():
+    return render_template('index.html')
+
+@app.route('/list')
+def list_ips():
+    ips = read_ips()
+    return render_template('list.html', ips=ips)
+
+@app.route('/add', methods=['GET', 'POST'])
+def add():
+    message = ''
+    if request.method == 'POST':
+        if 'file' in request.files:
+            file = request.files['file']
+            if file and file.filename.endswith('.csv'):
+                stream = file.stream.read().decode("UTF8").splitlines()
+                csv_input = csv.reader(stream)
+                for row in csv_input:
+                    for ip in row:
+                        add_ip(ip.strip())
+                message = 'IPs added successfully from CSV.'
+        elif 'ip' in request.form:
+            ip = request.form['ip']
+            if re.match(r'^\d+\.\d+\.\d+\.\d+$', ip):
+                add_ip(ip)
+                message = 'IP added successfully.'
+            else:
+                message = 'Invalid IP format.'
+    return render_template('add.html', message=message)
+
+@app.route('/delete/<ip>', methods=['POST'])
+def delete_ip(ip):
+    with open(INVENTORY_FILE, 'r') as f:
+        lines = f.readlines()
+
+    new_lines = []
+    inside_windows = False
+    for line in lines:
+        if line.strip() == '[windows]':
+            inside_windows = True
+            new_lines.append(line)
+            continue
+        elif line.strip().startswith('[') and line.strip() != '[windows]':
+            inside_windows = False
+        if inside_windows and line.strip() == ip:
+            continue
+        new_lines.append(line)
+
+    with open(INVENTORY_FILE, 'w') as f:
+        f.writelines(new_lines)
+    return redirect(url_for('list_ips'))
+
+@app.route('/export')
+def export():
+    ips = read_ips()
+    export_path = 'exported_ips.csv'
+    with open(export_path, 'w', newline='') as f:
+        writer = csv.writer(f)
+        for ip in ips:
+            writer.writerow([ip])
+    return send_file(export_path, as_attachment=True)
+
+@app.route('/run_script', methods=['GET', 'POST'])
+def run_script():
+    ips = read_ips()
+    result = None
+
+    if request.method == 'POST':
+        if not ips:
+            result = "No IPs found in inventory."
+        else:
+            try:
+                completed = subprocess.run(
+                    ['ansible-playbook', 'collect_users.yml', '-i', INVENTORY_FILE],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True
+                )
+                result = completed.stdout + '\n' + completed.stderr
+            except Exception as e:
+                result = f"Error running Ansible: {e}"
+
+    return render_template('run_script.html', result=result)
+
+
+if __name__ == '__main__':
+    app.run(debug=True, host='0.0.0.0')
